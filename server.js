@@ -5,6 +5,8 @@ const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
 const build = require('./lib/build');
+const mcp = require('./lib/mcp');
+const tplLib = require('./lib/templates');
 const { tagId } = require('./lib/pinyin');
 
 const ROOT = __dirname;
@@ -32,6 +34,7 @@ conf.lanmus = conf.lanmus || [];
 conf.links = conf.links || [];
 conf.tags = conf.tags || [];
 conf.template = conf.template || 'news';
+conf.mcp_token = conf.mcp_token || '';
 // 标签 id 是拼音，占用了核心页面名的加后缀避开
 const RESERVED_TAG_ID = ['index', '404', 'admin', 'assets', 'sitemap', 'rss', 'robots', 'api', 'page'];
 function uniqueTagId(name, keepId) {
@@ -158,6 +161,41 @@ function publish(p) {
   return saveArticle(p, null);
 }
 
+function deleteArticle(id) {
+  const n = data.articles.length;
+  data.articles = data.articles.filter((a) => String(a.id) !== String(id));
+  if (data.articles.length === n) throw new Error('没找到这篇');
+  saveJson(DATA_FILE, data);
+  rebuildAll();
+}
+function setTemplate(key) {
+  const t = tplLib.LIST.find((x) => x.key === key);
+  if (!t) throw new Error('没有这套模板：' + key);
+  conf.template = key;
+  saveJson(CONF_FILE, conf);
+  const r = rebuildAll();
+  return { msg: `已切换到「${t.name}」，全站已重建`, pages: r.pages };
+}
+// MCP 工具执行时用到的上下文
+function mcpContext(base) {
+  return {
+    base,
+    data,
+    build,
+    templates: tplLib.LIST,
+    getConf: () => conf,
+    lanmuTitle,
+    saveArticle,
+    deleteArticle,
+    setTemplate,
+    rebuildAll,
+  };
+}
+function mcpKey(req, u) {
+  const a = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+  return a || String(req.headers['x-mcp-key'] || '').trim() || (u.searchParams.get('key') || '').trim();
+}
+
 function adminHtml() {
   const f = path.join(ADMIN_DIR, 'index.html');
   return fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '后台页面缺失：admin/index.html';
@@ -167,6 +205,43 @@ const server = http.createServer(async (req, res) => {
   const base = `http://${req.headers.host || '127.0.0.1'}`;
   const u = new URL(req.url, base);
   const p = decodeURIComponent(u.pathname);
+
+  // ---- MCP 接口（单端点 /mcp，Streamable HTTP）----
+  if (p === '/mcp' || p === '/mcp/') {
+    const cors = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Mcp-Key, Mcp-Session-Id',
+      'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
+      'Access-Control-Expose-Headers': 'Mcp-Session-Id',
+    };
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, cors);
+      return res.end();
+    }
+    const rpcFail = (code, status, msg, http) => {
+      res.writeHead(http || 200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }, cors));
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code, message: msg } }));
+    };
+    if (!conf.mcp_token) return rpcFail(-32001, 403, 'MCP 未开启：到后台「MCP 接口」生成一个密钥', 403);
+    if (mcpKey(req, u) !== conf.mcp_token) {
+      res.writeHead(401, Object.assign({ 'Content-Type': 'application/json; charset=utf-8', 'WWW-Authenticate': 'Bearer' }, cors));
+      return res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32002, message: 'MCP 密钥不对' } }));
+    }
+    if (req.method !== 'POST') {
+      res.writeHead(405, Object.assign({ Allow: 'POST' }, cors));
+      return res.end('MCP 端点只接受 POST');
+    }
+    const raw = await readBody(req);
+    let payload;
+    try {
+      payload = JSON.parse(raw || '{}');
+    } catch (e) {
+      return rpcFail(-32700, 400, '请求体不是合法 JSON', 400);
+    }
+    const out = mcp.handle(payload, mcpContext(base));
+    res.writeHead(out ? 200 : 202, Object.assign({ 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }, cors));
+    return res.end(out ? JSON.stringify(out) : '');
+  }
 
   // ---- 只读接口 ----
   if (p === '/api/ping') return json(res, { ok: true, site: conf.site_name });
@@ -195,13 +270,27 @@ const server = http.createServer(async (req, res) => {
     return json(res, {
       code: 0,
       current: conf.template,
-      templates: require('./lib/templates').LIST.map((t) => ({
+      templates: tplLib.LIST.map((t) => ({
         key: t.key,
         name: t.name,
         desc: t.desc,
         active: t.key === conf.template,
         preview: `/preview-${t.key}.html`,
       })),
+    });
+  }
+  // MCP 后台配置：看密钥、端点、工具清单
+  if (p === '/api/mcp') {
+    if (!auth(req, u, null)) return json(res, { code: 1, msg: '密钥不对' }, 401);
+    const enabled = !!conf.mcp_token;
+    return json(res, {
+      code: 0,
+      enabled,
+      token: conf.mcp_token || '',
+      url: base + '/mcp',
+      protocol: mcp.PROTOCOL,
+      server: mcp.SERVER_INFO,
+      tools: mcp.TOOLS.map((t) => ({ name: t.name, description: t.description })),
     });
   }
   // 后台填标签名时问一下该用什么 id（拼音）
@@ -340,6 +429,18 @@ const server = http.createServer(async (req, res) => {
         rebuildAll();
         const t = LIST.find((x) => x.key === key);
         return json(res, { code: 0, msg: `已切换到「${t.name}」，全站已重建`, template: key });
+      }
+      if (p === '/api/mcp/gen') {
+        conf.mcp_token = mcp.newKey();
+        saveJson(CONF_FILE, conf);
+        return json(res, { code: 0, msg: '已生成新密钥，旧的立刻失效', token: conf.mcp_token, url: base + '/mcp' });
+      }
+      if (p === '/api/mcp/save') {
+        const tk = String(body.token || '').trim();
+        if (tk && !/^[\w\-.]{8,120}$/.test(tk)) return json(res, { code: 1, msg: '密钥只能用字母数字和 - _ .，8 位以上' });
+        conf.mcp_token = tk;
+        saveJson(CONF_FILE, conf);
+        return json(res, { code: 0, msg: tk ? 'MCP 已开启' : 'MCP 已停用', token: tk, url: base + '/mcp' });
       }
       if (p === '/api/link/save') {
         const title = String(body.title || '').trim();
