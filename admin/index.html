@@ -88,6 +88,7 @@ textarea{min-height:90px;resize:vertical}
     <a class="navitem on" data-v="dash"><i class="dot"></i>概览</a>
     <a class="navitem" data-v="settings"><i class="dot"></i>网站设置</a>
     <a class="navitem" data-v="template"><i class="dot"></i>模板管理</a>
+    <a class="navitem" data-v="mcp"><i class="dot"></i>MCP 接口</a>
     <a class="navitem" data-v="lanmu"><i class="dot"></i>栏目管理</a>
     <a class="navitem" data-v="tags"><i class="dot"></i>标签管理</a>
     <a class="navitem" data-v="article"><i class="dot"></i>文章管理</a>
@@ -414,6 +415,69 @@ function switchTpl(key, name){
   }).catch(fail);
 }
 
+// ---------------- MCP 接口 ----------------
+function mcpSnippet(){
+  var m = S.mcp || {};
+  return JSON.stringify({
+    mcpServers: {
+      'wanxiang-blog': {
+        type: 'http',
+        url: m.url || (location.origin + '/mcp'),
+        headers: { Authorization: 'Bearer ' + (m.token || 'sk-mcp-把你的密钥填这里') }
+      }
+    }
+  }, null, 2);
+}
+function viewMcp(){
+  var m = S.mcp || {};
+  var on = !!m.enabled;
+  var tools = m.tools || [];
+  return `<div class="card"><h2><i class="bar"></i>MCP 服务 ${on?'<em class="pill on">已开启</em>':'<em class="pill">未开启</em>'}</h2>
+    <div class="hint">开了之后，支持 MCP 的 AI 客户端（Claude、Cursor、Cherry Studio、豆包等）就能直接读文章、写文章、改文章、换模板，不用再走 HTTP 接口猜参数。</div>
+    <div class="row2" style="margin-top:14px">
+      <label class="f"><span>接口地址（固定的，不用改）</span><input id="mcp-url" readonly value="${esc(m.url || (location.origin + '/mcp'))}"></label>
+      <label class="f"><span>协议版本</span><input readonly value="${esc(m.protocol || '2025-06-18')}　Streamable HTTP"></label>
+    </div>
+    <label class="f"><span>MCP 密钥（Authorization: Bearer 后面这串）</span>
+      <div style="display:flex;gap:8px">
+        <input id="mcp-token" value="${esc(m.token || '')}" placeholder="还没生成，点右边按钮">
+        <button class="btn" style="white-space:nowrap" onclick="genMcp()">生成新密钥</button>
+        <button class="btn primary" style="white-space:nowrap" onclick="saveMcp()">保存</button>
+        ${on?'<button class="btn danger" style="white-space:nowrap" onclick="offMcp()">停用</button>':''}
+      </div>
+    </label>
+    <div class="hint">生成新密钥会让旧密钥立刻失效，已经配好的客户端要重新换一遍。留空保存等于关掉 MCP。</div>
+  </div>
+  <div class="card"><h2><i class="bar"></i>客户端怎么填</h2>
+    <div class="hint">把下面这段贴到客户端的 MCP 配置里（Claude Desktop 的 claude_desktop_config.json、Cursor 的 mcp.json 都认这个结构）。</div>
+    <pre id="mcp-cfg" style="background:var(--brand2,#f3f6fb);padding:14px;border-radius:8px;overflow:auto;font-size:12.5px;line-height:1.6">${esc(mcpSnippet())}</pre>
+    <button class="btn sm" onclick="copyMcp()">复制配置</button>
+    <div class="hint">注意：这个地址要客户端能访问。跑在本机就是这个内网地址；给外面用就得有公网 IP 或隧道，Firebase Hosting 只放静态页，接不了 MCP。</div>
+  </div>
+  <div class="card"><h2><i class="bar"></i>能调的工具（${tools.length} 个）</h2>
+    ${tools.length ? `<table><thead><tr><th style="width:230px">工具</th><th>干什么</th></tr></thead><tbody>
+      ${tools.map(function(t){ return `<tr><td class="t" style="font-family:ui-monospace,Consolas,monospace">${esc(t.name)}</td><td>${esc(t.description)}</td></tr>`; }).join('')}
+    </tbody></table>` : '<div class="empty">工具清单没加载出来。</div>'}
+    <div class="hint">调用方式：POST /mcp，body 是 JSON-RPC，method 用 <code>tools/call</code>，params.name 填上面的工具名。</div>
+  </div>`;
+}
+function genMcp(){
+  if(!confirm('生成新密钥会让旧密钥立刻失效，继续？')) return;
+  api('/api/mcp/gen', {}).then(function(j){ toast(j.msg); reload().then(function(){ go('mcp'); }); }).catch(fail);
+}
+function saveMcp(){
+  api('/api/mcp/save', { token:$('mcp-token').value.trim() }).then(function(j){ toast(j.msg); reload().then(function(){ go('mcp'); }); }).catch(fail);
+}
+function offMcp(){
+  if(!confirm('停用 MCP？所有客户端会立刻连不上。')) return;
+  api('/api/mcp/save', { token:'' }).then(function(j){ toast(j.msg); reload().then(function(){ go('mcp'); }); }).catch(fail);
+}
+function copyMcp(){
+  var txt = $('mcp-cfg').textContent;
+  if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(txt).then(function(){ toast('已复制'); }, function(){ toast('复制失败，手动选一下'); }); }
+  else { var r=document.createRange(); r.selectNode($('mcp-cfg')); window.getSelection().removeAllRanges(); window.getSelection().addRange(r); toast('已选中，Ctrl+C 复制'); }
+}
+
 // ---------------- 通用 ----------------
 function act(what){
   if(what==='rebuild'){ api('/api/rebuild', {}).then(function(j){ toast(j.msg); }).catch(fail); }
@@ -425,9 +489,10 @@ function reload(){
     api('/api/list?size=200').then(function(j){ S.article = j.list || []; }),
     api('/api/tags').then(function(j){ S.tags = j.tags || []; }),
     api('/api/templates').then(function(j){ S.tpl = j.templates || []; S.tplCur = j.current; }),
+    api('/api/mcp').then(function(j){ S.mcp = j; }),
   ]).catch(fail);
 }
-var TITLES = { dash:'概览', settings:'网站设置', template:'模板管理', lanmu:'栏目管理', tags:'标签管理', article:'文章管理', links:'友情链接' };
+var TITLES = { dash:'概览', settings:'网站设置', template:'模板管理', mcp:'MCP 接口', lanmu:'栏目管理', tags:'标签管理', article:'文章管理', links:'友情链接' };
 function go(v){
   S.cur = v;
   Array.prototype.forEach.call(document.querySelectorAll('.navitem'), function(a){ a.classList.toggle('on', a.dataset.v===v); });
@@ -435,6 +500,7 @@ function go(v){
   if(v==='dash') $('view').innerHTML = viewDash();
   if(v==='settings') $('view').innerHTML = viewSettings();
   if(v==='template') $('view').innerHTML = viewTemplate();
+  if(v==='mcp') $('view').innerHTML = viewMcp();
   if(v==='lanmu') $('view').innerHTML = viewLanmu();
   if(v==='tags') $('view').innerHTML = viewTags();
   if(v==='article') $('view').innerHTML = viewArticle();
