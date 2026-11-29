@@ -1,9 +1,0 @@
-- name: Baka's website Action
-  # You may pin to the exact commit or the version.
-  # uses: saubaka-offical/bakaaction@73840f387797dfc37e5804c31458599ed5d61c64
-  uses: saubaka-offical/bakaaction@v1.0.1
-  with:
-    # 构建产物目录（例如 dist 或 public）
-    build_dir: 
-    # GitHub Token（通常用 secrets.GITHUB_TOKEN）
-    token: 
